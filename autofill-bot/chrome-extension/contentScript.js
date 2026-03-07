@@ -35,55 +35,7 @@
     });
   }
 
-  function guessSelectorsForLogicalName(name) {
-    // basic heuristics for common JR-West form fields
-    const s = name && name.toLowerCase();
-    if (!s) return [];
-    if (s.includes('origin') || s.includes('depart') || s.includes('from')) {
-      return [
-        'input[name="inputDepartStName"]',
-        'input[name*="depart"]',
-        'input[placeholder*="出発"]',
-        'input[aria-label*="出発"]',
-        'input[type="search"]'
-      ];
-    }
-    if (s.includes('destination') || s.includes('arrive') || s.includes('to')) {
-      return [
-        'input[name="inputArriveStName"]',
-        'input[name*="arrive"]',
-        'input[placeholder*="到着"]',
-        'input[aria-label*="到着"]',
-        'input[type="search"]'
-      ];
-    }
-    if (s.includes('date')) {
-      return [
-        'input[name="inputDate"]',
-        'input[type="date"]',
-        'input[placeholder*="日"]',
-        'input[aria-label*="日"]'
-      ];
-    }
-    if (s.includes('time') || s.includes('hour') || s.includes('minute')) {
-      return [
-        'input[name="inputTime"]',
-        'select[name="inputHour"]',
-        'select[name="inputMinute"]',
-        'input[type="time"]'
-      ];
-    }
-    if (s.includes('option') || s.includes('seto') || s.includes('sunrise')) {
-      return [
-        '#opt-seto-solo',
-        '#opt-seto-single',
-        '#opt-seto-twin',
-        'input[type="radio"][value*="seto"]',
-        'label:contains("Sunrise Seto")'
-      ];
-    }
-    return [];
-  }
+  // Removed website-specific guessing logic. All selectors must be provided in the config file.
 
   async function performAction(field) {
     const { action, selector, value, name } = field;

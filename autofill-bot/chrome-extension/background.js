@@ -1,7 +1,7 @@
 // Background service worker: open three tabs and inject the content script
 // Background service worker: handle runConfig messages and execute sequentially
 
-const DEFAULT_URL = 'https://www.westjr.co.jp/travel-information/tc/tickets-passes/route-search/';
+// No default URL. All URLs must be provided in the config file.
 
 async function createTabWithRetry(createProps, attempts = 6, delay = 500) {
   for (let i = 0; i < attempts; i++) {
@@ -24,7 +24,7 @@ async function openAndFillSequential(url, testCases, keepOpen) {
   const noSelectorNeeded = new Set(['waitForUrlIncludes', 'waitForNavigation']);
   for (const tc of testCases) {
     try {
-      const created = await createTabWithRetry({ url: url || DEFAULT_URL, active: false });
+      const created = await createTabWithRetry({ url: url, active: false });
       await chrome.scripting.executeScript({ target: { tabId: created.id }, files: ['chrome-extension/contentScript.js'] });
       // small wait to allow page scripts to initialize
       await new Promise((r) => setTimeout(r, 800));

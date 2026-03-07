@@ -1,18 +1,18 @@
 # Chrome Autofill Bot Extension
 
-This extension automates form filling for the West Japan Railway route search page. It uses a configuration file to define test cases and selectors for each action.
+This extension automates form filling for any webpage using a configuration file to define test cases and selectors for each action.
 
 ## Features
-- Supports multiple test cases for Sunrise Seto (solo, single, twin)
+- Supports multiple test cases for any webpage
 - Uses flexible selectors for reliable button clicks
 - Easily customizable via config files
 
 ## Usage
 1. Place your config file (e.g., simple_config.json) in the chrome-extension directory.
-2. Run the extension in Chrome to autofill and submit the form.
+2. Run the extension in Chrome to autofill and submit forms on any webpage.
 
 ## Configuration Example
-See simple_config.json for a minimal working config.
+See simple_config.json for a minimal working config. All webpage-specific selectors, actions, and logic must be defined in your config file. The extension itself contains no site-specific code.
 
 ## Project Setup
 - Unnecessary files and sensitive configs (config-prod.json, task.md) are excluded from version control.
