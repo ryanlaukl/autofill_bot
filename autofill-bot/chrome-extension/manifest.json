@@ -3,14 +3,13 @@
   "name": "Autofill Tabs",
   "version": "0.1.0",
   "description": "Open multiple tabs and autofill forms using a config file.",
-  "permissions": ["tabs", "scripting", "storage"],
+  "permissions": ["tabs", "scripting", "storage", "webNavigation"],
   "web_accessible_resources": [{
     "resources": ["contentScript.js", "configs/*"],
     "matches": ["<all_urls>"]
   }],
   "host_permissions": [
-    "<all_urls>",
-    "https://e5489.jr-odekake.net/*"
+    "<all_urls>"
   ],
   "action": {
     "default_title": "Open autofill tabs",
