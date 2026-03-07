@@ -1,0 +1,20 @@
+{
+  "url": "https://www.westjr.co.jp/travel-information/tc/tickets-passes/route-search/",
+  "test_cases": [
+    {
+      "id": "sunrise-seto-simple",
+      "name": "Sunrise Seto Simple",
+      "fields": [
+        { "action": "select_by_text", "selector": "select[name=\"inputTransportType\"]", "value": "SUNRISE-SETO SOLO（Tokyo～Takamatsu）" },
+        { "action": "select", "selector": "select.js-select-year", "value": "2026" },
+        { "action": "select", "selector": "select.js-select-month", "value": "04" },
+        { "action": "select", "selector": "select.js-select-day", "value": "07" },
+        { "action": "select", "selector": "select[name=\"inputHour\"]", "value": "18" },
+        { "action": "select", "selector": "select[name=\"inputMinute\"]", "value": "00" },
+        { "action": "select", "selector": "select[name=\"inputDepartStName\"]", "value": "Tokyo" },
+        { "action": "select", "selector": "select[name=\"inputArriveStName\"]", "value": "Takamatsu%28Kagawa%20Pref.%29" },
+        { "action": "click", "selector": ["button.submit_btn.submit-area__btn.active","button[type=submit]"] }
+      ]
+    }
+  ]
+}

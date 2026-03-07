@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "Autofill Tabs — JR West Route Search (root manifest)",
+  "version": "0.1.0",
+  "description": "Compatibility manifest so Chrome can load the whole repo folder; delegates files to chrome-extension/",
+  "permissions": ["tabs", "scripting", "storage"],
+  "host_permissions": [
+    "https://www.westjr.co.jp/*"
+  ],
+  "action": {
+    "default_title": "Open autofill tabs",
+    "default_popup": "chrome-extension/popup.html"
+  },
+  "background": {
+    "service_worker": "chrome-extension/background.js"
+  }
+}
