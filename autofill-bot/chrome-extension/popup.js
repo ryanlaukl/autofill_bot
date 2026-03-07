@@ -1,84 +1,253 @@
-const fileInput = document.getElementById('file');
-const logEl = document.getElementById('log');
-const keepOpenEl = document.getElementById('keepOpen');
-const runSelectedBtn = document.getElementById('runSelected');
-const runAllBtn = document.getElementById('runAll');
-const casesListEl = document.getElementById('casesList');
+﻿(function() {
+  var fileInput    = document.getElementById('file');
+  var logEl        = document.getElementById('log');
+  var keepOpenEl   = document.getElementById('keepOpen');
+  var runSelBtn    = document.getElementById('runSelected');
+  var runAllBtn    = document.getElementById('runAll');
+  var runActiveBtn = document.getElementById('runActive');
+  var listEl       = document.getElementById('casesList');
 
-let loadedConfig = null;
+  var configs = [];
 
-function log(msg){
-  logEl.value += msg + '\n';
-  logEl.scrollTop = logEl.scrollHeight;
-}
-
-function renderCases(cfg) {
-  loadedConfig = cfg;
-  const cases = cfg.test_cases || cfg.testCases || [];
-  if (!cases.length) {
-    casesListEl.textContent = '(no test cases found)';
-    return;
+  function log(msg) {
+    console.log('[popup]', msg);
+    if (logEl) { logEl.value += msg + '\n'; logEl.scrollTop = logEl.scrollHeight; }
   }
-  casesListEl.innerHTML = '';
-  cases.forEach((c, i) => {
-    const id = c.id || c.name || ('case-' + i);
-    const div = document.createElement('div');
-    div.style.marginTop = '6px';
-    div.innerHTML = `<label><input type="checkbox" data-idx="${i}" checked /> ${id}</label>`;
-    casesListEl.appendChild(div);
+
+  function renderConfigs() {
+    listEl.innerHTML = '';
+    if (!configs.length) { listEl.textContent = '(no configs loaded)'; return; }
+    configs.forEach(function(c, i) {
+      var label = (c.name || c.url || ('config-' + i));
+      var div = document.createElement('div');
+      div.style.marginTop = '6px';
+      div.innerHTML = '<label><input type="checkbox" data-idx="' + i + '" checked> ' + label + '</label>';
+      listEl.appendChild(div);
+    });
+    log('Loaded ' + configs.length + ' config(s). Select and click Run.');
+  }
+
+  function getSelected() {
+    return Array.from(listEl.querySelectorAll('input[type=checkbox]'))
+      .filter(function(cb) { return cb.checked; })
+      .map(function(cb) { return configs[Number(cb.dataset.idx)]; })
+      .filter(Boolean);
+  }
+
+  // ---- Load bundled configs from configs/index.json ----
+  function loadBundled() {
+    var idxUrl = chrome.runtime.getURL('configs/index.json');
+    log('Fetching bundled index: ' + idxUrl);
+    fetch(idxUrl)
+      .then(function(r) {
+        if (!r.ok) { log('No bundled index found.'); return null; }
+        return r.json();
+      })
+      .then(function(idx) {
+        if (!idx) return;
+        var files = Array.isArray(idx.files) ? idx.files : [];
+        log('Index lists ' + files.length + ' file(s)');
+        var promises = files.map(function(f) {
+          return fetch(chrome.runtime.getURL('configs/' + f))
+            .then(function(r) { return r.ok ? r.json() : null; })
+            .then(function(cfg) {
+              if (cfg) { configs.push(cfg); log('  + ' + (cfg.name || f)); }
+            })
+            .catch(function(e) { log('  ! Error loading ' + f + ': ' + e.message); });
+        });
+        return Promise.all(promises);
+      })
+      .then(function() { if (configs.length) renderConfigs(); })
+      .catch(function(e) { log('loadBundled error: ' + e.message); });
+  }
+
+  // ---- File input ----
+  fileInput.addEventListener('change', function() {
+    var f = fileInput.files[0];
+    if (!f) return;
+    f.text().then(function(txt) {
+      var parsed = JSON.parse(txt);
+      var pages = [];
+      if (Array.isArray(parsed)) pages = parsed;
+      else if (parsed && Array.isArray(parsed.pages)) pages = parsed.pages;
+      else if (parsed && (parsed.url || parsed.name)) pages = [parsed];
+      if (!pages.length) { log('No pages found in file.'); return; }
+      configs = pages;
+      renderConfigs();
+    }).catch(function(e) { log('Parse error: ' + e.message); });
   });
-}
 
-fileInput.addEventListener('change', async () => {
-  const f = fileInput.files[0];
-  if (!f) { log('No file selected'); return; }
-  try {
-    const txt = await f.text();
-    const cfg = JSON.parse(txt);
-    log('Config parsed. Found ' + ((cfg.test_cases||cfg.testCases||[]).length) + ' cases.');
-    renderCases(cfg);
-  } catch (e) {
-    log('Failed to read or parse file: ' + e.message);
-  }
-});
-
-function sendConfigCases(casesToSend) {
-  if (!casesToSend || !casesToSend.length) { log('No cases selected'); return; }
-  const keepOpen = !!keepOpenEl.checked;
-  const cfg = { test_cases: casesToSend, url: (loadedConfig && loadedConfig.url) || undefined };
-  log('Sending ' + casesToSend.length + ' case(s) to background...');
-  chrome.runtime.sendMessage({ command: 'runConfig', config: cfg, keepOpen }, (resp) => {
-    if (chrome.runtime.lastError) {
-      log('Error sending message: ' + chrome.runtime.lastError.message);
-      return;
-    }
-    log('Background acknowledged: ' + JSON.stringify(resp));
-    if (resp && resp.cases) {
-      for (const c of resp.cases) {
-        try {
-          log('Case ' + c.id + ': ' + JSON.stringify(c.result));
-          if (c.result && c.result.results) {
-            for (const r of c.result.results) {
-              log(' - field: ' + JSON.stringify(r.field) + ' => ' + JSON.stringify(r.result));
-            }
-          }
-        } catch (e) { }
+  // ---- Tab helpers (used by both background-fallback and run-in-active-tab) ----
+  function waitForTabCompletePop(tabId, timeoutMs) {
+    return new Promise(function(resolve) {
+      var done = false;
+      var tid = setTimeout(function() { settle(null); }, timeoutMs || 60000);
+      function settle(url) {
+        if (done) return; done = true;
+        clearTimeout(tid);
+        chrome.tabs.onUpdated.removeListener(onUpd);
+        resolve(url);
       }
-    }
+      function onUpd(id, change, tab) {
+        if (id !== tabId) return;
+        if (change.status === 'complete') settle(tab && tab.url);
+      }
+      chrome.tabs.onUpdated.addListener(onUpd);
+      setTimeout(function() {
+        if (done) return;
+        chrome.tabs.get(tabId, function(tab) {
+          if (chrome.runtime.lastError || done) return;
+          if (tab && tab.status === 'complete') settle(tab.url);
+        });
+      }, 300);
+    });
+  }
+
+  function waitForNavPop(tabId, fromUrl, timeoutMs) {
+    return new Promise(function(resolve) {
+      var done = false, urlLeft = false;
+      var tid = setTimeout(function() { settle({ timedOut: true }); }, timeoutMs || 90000);
+      function settle(r) { if (done) return; done = true; clearTimeout(tid); chrome.tabs.onUpdated.removeListener(onUpd); resolve(r); }
+      function onUpd(id, change, tab) {
+        if (done || id !== tabId) return;
+        var url = tab && tab.url;
+        if (url && url !== fromUrl) urlLeft = true;
+        if (change.status === 'loading' && url && url !== fromUrl) urlLeft = true;
+        if (urlLeft && change.status === 'complete') settle({ url: url });
+      }
+      chrome.tabs.onUpdated.addListener(onUpd);
+    });
+  }
+
+  function injectViaSend(tabId, actions, caseId) {
+    return new Promise(function(resolve) {
+      var settled = false;
+      function viaScript() {
+        if (settled) return; settled = true;
+        chrome.scripting.executeScript({
+          target: { tabId: tabId },
+          func: function(acts, id) {
+            window.postMessage({ source: 'autofill-bot-controller', command: 'fill', actions: acts, caseId: id }, '*');
+          },
+          args: [actions, caseId]
+        }, function() {
+          var e = chrome.runtime.lastError;
+          if (e) log('executeScript error: ' + e.message);
+          resolve({ ok: !e, via: 'executeScript' });
+        });
+      }
+      try {
+        chrome.tabs.sendMessage(tabId, { action: 'fill', fields: actions, caseId: caseId }, function(resp) {
+          if (settled) return;
+          var e = chrome.runtime.lastError;
+          if (e) { viaScript(); } else { settled = true; resolve(resp || { ok: true, via: 'sendMessage' }); }
+        });
+      } catch(e) { viaScript(); }
+    });
+  }
+
+  // ---- Run via background service worker ----
+  function runViaBackground(pages, keepOpen) {
+    return new Promise(function(resolve, reject) {
+      chrome.runtime.sendMessage({ command: 'runConfig', config: pages, keepOpen: keepOpen }, function(resp) {
+        var err = chrome.runtime.lastError;
+        if (err) reject(new Error(err.message)); else resolve(resp);
+      });
+    });
+  }
+
+  // ---- Fallback: run directly from popup (if background unreachable) ----
+  function runDirect(pages, keepOpen) {
+    var chain = Promise.resolve();
+    pages.forEach(function(pageCfg) {
+      chain = chain.then(function() {
+        var name = pageCfg.name || pageCfg.url;
+        var preFields  = pageCfg.preActions  || pageCfg.actions || [];
+        var postFields = pageCfg.postActions || [];
+        var tabId, initialUrl;
+        log('[direct] Opening ' + name);
+        return new Promise(function(res) { chrome.tabs.create({ url: pageCfg.url, active: true }, res); })
+        .then(function(tab) { tabId = tab.id; return waitForTabCompletePop(tabId, 60000); })
+        .then(function(url) {
+          initialUrl = url;
+          log('[direct] Page loaded: ' + initialUrl);
+          return injectViaSend(tabId, preFields, name + '-pre');
+        })
+        .then(function(r) {
+          log('[direct] pre-actions: ' + JSON.stringify(r));
+          if (!postFields.length) return;
+          log('[direct] Waiting for navigation...');
+          return waitForNavPop(tabId, initialUrl, 90000)
+          .then(function(nav) {
+            log('[direct] Navigation: ' + JSON.stringify(nav));
+            if (nav.timedOut) { log('[direct] Nav timed out.'); return; }
+            return new Promise(function(r) { setTimeout(r, 1000); })
+            .then(function() { return injectViaSend(tabId, postFields, name + '-post'); })
+            .then(function(r) { log('[direct] post-actions: ' + JSON.stringify(r)); });
+          });
+        })
+        .then(function() {
+          log('[direct] Done: ' + name);
+          if (!keepOpen && tabId) { try { chrome.tabs.remove(tabId); } catch(e) {} }
+        })
+        .catch(function(e) { log('[direct] Error for ' + name + ': ' + e.message); });
+      });
+    });
+    return chain;
+  }
+
+  // ---- Main run handler ----
+  function runPages(pages) {
+    if (!pages.length) { log('No pages selected.'); return; }
+    var keepOpen = !!keepOpenEl.checked;
+    log('--- Running ' + pages.length + ' page(s) ---');
+    runViaBackground(pages, keepOpen)
+      .then(function(resp) { log('Background done: ' + JSON.stringify(resp)); })
+      .catch(function(e) {
+        log('Background unavailable (' + e.message + '), running directly from popup...');
+        runDirect(pages, keepOpen);
+      });
+  }
+
+  // ---- Run in currently active tab (quick test) ----
+  runActiveBtn.addEventListener('click', function() {
+    var pages = getSelected();
+    if (!pages.length) { log('No page selected.'); return; }
+    var pageCfg = pages[0];
+    var name = pageCfg.name || pageCfg.url;
+    log('--- Run in active tab: ' + name + ' ---');
+    chrome.tabs.query({ active: true, currentWindow: true }, function(tabs) {
+      if (!tabs || !tabs.length) { log('No active tab.'); return; }
+      var tabId  = tabs[0].id;
+      var tabUrl = tabs[0].url;
+      var preFields  = pageCfg.preActions  || pageCfg.actions || [];
+      var postFields = pageCfg.postActions || [];
+      log('Injecting pre-actions...');
+      injectViaSend(tabId, preFields, name + '-pre')
+      .then(function(r) {
+        log('pre-actions: ' + JSON.stringify(r));
+        if (!postFields.length) { log('Done (no post-actions).'); return; }
+        log('Waiting for navigation from active tab...');
+        return waitForNavPop(tabId, tabUrl, 90000)
+        .then(function(nav) {
+          log('Navigation: ' + JSON.stringify(nav));
+          if (nav.timedOut) { log('Nav timed out.'); return; }
+          return new Promise(function(r) { setTimeout(r, 1000); })
+          .then(function() {
+            log('Injecting post-actions...');
+            return injectViaSend(tabId, postFields, name + '-post');
+          })
+          .then(function(r) { log('post-actions: ' + JSON.stringify(r)); });
+        });
+      })
+      .then(function() { log('Active tab run complete.'); })
+      .catch(function(e) { log('Error: ' + e.message); });
+    });
   });
-}
 
-runSelectedBtn.addEventListener('click', () => {
-  if (!loadedConfig) { log('No config loaded'); return; }
-  const cases = loadedConfig.test_cases || loadedConfig.testCases || [];
-  const checks = Array.from(casesListEl.querySelectorAll('input[type=checkbox]'));
-  const selected = checks.filter(ch => ch.checked).map(ch => cases[Number(ch.dataset.idx)]);
-  sendConfigCases(selected);
-});
+  runSelBtn.addEventListener('click', function() { runPages(getSelected()); });
+  runAllBtn.addEventListener('click', function() { runPages(configs.slice()); });
 
-runAllBtn.addEventListener('click', () => {
-  if (!loadedConfig) { log('No config loaded'); return; }
-  const cases = loadedConfig.test_cases || loadedConfig.testCases || [];
-  sendConfigCases(cases);
-});
-
+  // Auto-load bundled configs on open
+  loadBundled();
+})();

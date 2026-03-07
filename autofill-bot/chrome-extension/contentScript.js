@@ -35,10 +35,125 @@
     });
   }
 
+  // Robust click helper: try multiple methods to activate an element
+  function ensureClick(el) {
+    try { el.click(); return true; } catch (e) {}
+    try { el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })); return true; } catch (e) {}
+    try { el.focus && el.focus(); el.dispatchEvent && el.dispatchEvent(new Event('click', { bubbles: true })); return true; } catch (e) {}
+    return false;
+  }
+
+  // Hook history and popstate to dispatch a custom URL-change event for SPA navigation
+  function hookUrlChange() {
+    if (window.__autofill_url_hooked) return;
+    window.__autofill_url_hooked = true;
+    window.__autofill_last_url = location.href;
+    function dispatchUrlChange() {
+      try {
+        const ev = new CustomEvent('autofill-url-change', { detail: { url: location.href } });
+        window.dispatchEvent(ev);
+        window.__autofill_last_url = location.href;
+      } catch (e) {}
+    }
+    const _push = history.pushState;
+    const _replace = history.replaceState;
+    history.pushState = function () { const r = _push.apply(this, arguments); dispatchUrlChange(); return r; };
+    history.replaceState = function () { const r = _replace.apply(this, arguments); dispatchUrlChange(); return r; };
+    window.addEventListener('popstate', dispatchUrlChange);
+    window.addEventListener('hashchange', dispatchUrlChange);
+  }
+
   // Removed website-specific guessing logic. All selectors must be provided in the config file.
 
+  // Ensure URL hooks are active so we can rely on event-driven URL detection
+  try { hookUrlChange(); } catch (e) {}
+
   async function performAction(field) {
+    console.log('[AutofillBot] Running action:', field.action, field);
     const { action, selector, value, name } = field;
+    // Custom action: choose_option (generic)
+    if (action === 'choose_option') {
+      const {
+        optionSelector,
+        clickSelector,
+        confirmSelector,
+        scoringRules = []
+      } = field;
+      console.log('[AutofillBot] choose_option: optionSelector:', optionSelector);
+      const options = Array.from(document.querySelectorAll(optionSelector || ''));
+      // fallback: if no option elements found, try to detect radio inputs directly
+      if (options.length === 0 && clickSelector) {
+        try {
+          const radios = Array.from(document.querySelectorAll(clickSelector));
+          if (radios.length === 1) {
+            // single radio present - click it and confirm
+            try { radios[0].click(); } catch (e) { radios[0].dispatchEvent(new MouseEvent('click', { bubbles: true })); }
+            if (confirmSelector) {
+              const confirmBtn = document.querySelector(confirmSelector);
+              if (confirmBtn) { try { confirmBtn.click(); } catch (e) { confirmBtn.dispatchEvent(new MouseEvent('click', { bubbles: true })); } }
+            }
+            return { ok: true, picked: 'single-radio-fallback', optionCount: 0 };
+          }
+          // if any radio is already checked, just confirm
+          const checked = radios.find(r => r.checked);
+          if (checked) {
+            if (confirmSelector) {
+              const confirmBtn = document.querySelector(confirmSelector);
+              if (confirmBtn) { try { confirmBtn.click(); } catch (e) { confirmBtn.dispatchEvent(new MouseEvent('click', { bubbles: true })); } }
+            }
+            return { ok: true, picked: 'existing-checked-radio', optionCount: radios.length };
+          }
+        } catch (e) {
+          console.warn('[AutofillBot] choose_option: fallback radios check failed', e);
+        }
+      }
+      console.log('[AutofillBot] choose_option: found options:', options.length);
+      let scoredOptions = [];
+      for (const option of options) {
+        console.log('[AutofillBot] choose_option: scoring option:', option);
+        let score = 0;
+        let ruleMatches = [];
+        for (const rule of scoringRules) {
+          console.log('[AutofillBot] choose_option: scoring rule:', rule);
+          let match = false;
+          if (rule.selector) {
+            const el = option.querySelector(rule.selector);
+            console.log('[AutofillBot] choose_option: rule selector result:', el);
+            if (el) {
+              if (rule.attribute && rule.value !== undefined) {
+                if (el.getAttribute(rule.attribute) === rule.value) match = true;
+              } else {
+                match = true;
+              }
+            }
+          }
+          if (match) {
+            score += rule.priority || 1;
+            ruleMatches.push(rule);
+          }
+        }
+        if (score > 0) scoredOptions.push({ option, score, ruleMatches });
+      }
+      scoredOptions.sort((a, b) => b.score - a.score);
+      console.log('[AutofillBot] choose_option: scoredOptions:', scoredOptions);
+      // If no scoring rules matched but options exist, pick the first option as a sensible default
+      const targetOption = (scoredOptions.length ? scoredOptions[0].option : (options.length ? options[0] : null));
+      if (targetOption) {
+        const clickTarget = clickSelector ? targetOption.querySelector(clickSelector) : targetOption;
+        console.log('[AutofillBot] choose_option: clickTarget:', clickTarget);
+        if (clickTarget) {
+          clickTarget.click();
+          if (confirmSelector) {
+            const confirmBtn = document.querySelector(confirmSelector);
+            console.log('[AutofillBot] choose_option: confirmBtn:', confirmBtn);
+            if (confirmBtn) confirmBtn.click();
+          }
+          return { ok: true, picked: scoredOptions[0].ruleMatches.map(r => r.value || r.selector).join(','), option: targetOption.outerHTML };
+        }
+      }
+      console.warn('[AutofillBot] choose_option: No option selected. Options found:', options.length);
+      return { ok: false, reason: 'no-option-selected', optionsCount: options.length };
+    }
     // Actions that do NOT require a selector should be handled early
     if (action === 'waitForNavigation') {
       const start = location.href;
@@ -52,28 +167,50 @@
     }
 
     if (action === 'waitForUrlIncludes') {
-      const want = String(value || field.value || '');
+      const want = String(value || field.value || '') || '';
+      const wantLower = want.toLowerCase();
       const timeoutMs = field.timeout || 10000;
-      const startTs = Date.now();
-      while (Date.now() - startTs < timeoutMs) {
-        if (location.href.indexOf(want) !== -1) return { ok: true, url: location.href };
-        await new Promise((r) => setTimeout(r, 200));
-      }
-      return { ok: false, reason: 'url-timeout', url: location.href };
+      // immediate match
+      try {
+        if (wantLower && (location.href || '').toLowerCase().indexOf(wantLower) !== -1) return { ok: true, url: location.href };
+      } catch (e) {}
+      // wait for future URL-change events
+      return await new Promise((resolve) => {
+        let done = false;
+        const onUrl = (ev) => {
+          try {
+            const href = (ev && ev.detail && ev.detail.url) || location.href;
+            if (wantLower && (href || '').toLowerCase().indexOf(wantLower) !== -1) {
+              done = true;
+              cleanup();
+              resolve({ ok: true, url: href });
+            }
+          } catch (e) {}
+        };
+        const t = setTimeout(() => {
+          if (done) return;
+          cleanup();
+          resolve({ ok: false, reason: 'url-timeout', url: location.href });
+        }, timeoutMs);
+        function cleanup() {
+          clearTimeout(t);
+          window.removeEventListener('autofill-url-change', onUrl);
+        }
+        window.addEventListener('autofill-url-change', onUrl);
+      });
     }
 
     // From here on we expect an element selector for DOM actions
     let selCandidate = selector;
-    if (!selCandidate && name) {
-      selCandidate = guessSelectorsForLogicalName(name);
-    }
     if (!selCandidate) {
-      console.warn('performAction missing selector/name for field', JSON.stringify(field, null, 2));
+      console.warn('performAction missing selector for field', JSON.stringify(field, null, 2));
       return { ok: false, reason: 'selector-missing', field };
     }
 
     try {
-      const el = await waitForSelector(selCandidate, 7000).catch(() => null);
+      console.log('[AutofillBot] waitForSelector:', selCandidate);
+      let el = await waitForSelector(selCandidate, 7000).catch(() => null);
+      console.log('[AutofillBot] waitForSelector result:', el);
       // If the configured selector is a string that matches multiple OPTIONs, prefer an
       // OPTION whose visible text exactly equals the requested value (normalized).
       if (action === 'select' && typeof field.selector === 'string' && field.value) {
@@ -121,8 +258,57 @@
         }
       }
       if (!el) {
-        console.warn('Selector not found:', selCandidate);
-        return { ok: false, reason: 'not-found', selector: selCandidate };
+        // Click-specific fallback: try multiple heuristics to find an input/button
+        if (action === 'click') {
+          try {
+            const selStr = String(selCandidate || '');
+            // extract value or name whether quoted or not
+            const valMatch = selStr.match(/value\s*=\s*(?:["']([^"']+)["']|([^\]\s,]+))/);
+            const nameMatch = selStr.match(/name\s*=\s*(?:["']([^"']+)["']|([^\]\s,]+))/);
+            // try exact matching on input/button value
+            if (valMatch) {
+              const wantV = valMatch[1] || valMatch[2];
+              let found = Array.from(document.querySelectorAll('input,button')).find(c => String(c.value) === wantV || (c.getAttribute && c.getAttribute('value') === wantV));
+              if (!found) {
+                // try contains/ends-with heuristics
+                found = Array.from(document.querySelectorAll('input[type=radio],input[type=checkbox],button')).find(c => (c.value || '').indexOf(wantV) !== -1 || (c.getAttribute && (c.getAttribute('value') || '').indexOf(wantV) !== -1));
+              }
+              if (found) {
+                console.log('[AutofillBot] click-fallback: found by value', wantV, found);
+                el = found;
+              }
+            }
+            // try name matching
+            if (!el && nameMatch) {
+              const wantN = nameMatch[1] || nameMatch[2];
+              const founds = Array.from(document.querySelectorAll(`[name="${wantN}"]`));
+              if (founds && founds.length) {
+                console.log('[AutofillBot] click-fallback: found by name', wantN, founds[0]);
+                el = founds[0];
+              }
+            }
+            // try direct attribute selector search (common case input[name="sewerage1_1"][value="4110040"])
+            if (!el && selStr && selStr.indexOf('[') !== -1) {
+              try {
+                const q = selStr;
+                const found = document.querySelector(q);
+                if (found) { console.log('[AutofillBot] click-fallback: found by direct querySelector', q); el = found; }
+              } catch (e) {}
+            }
+            // try searching for radio by value alone
+            if (!el && valMatch) {
+              const wantV = valMatch[1] || valMatch[2];
+              const found = document.querySelector(`input[type=radio][value*="${wantV}"]` ) || document.querySelector(`input[value*="${wantV}"]`);
+              if (found) { console.log('[AutofillBot] click-fallback: found radio by value contains', wantV); el = found; }
+            }
+          } catch (e) {
+            console.warn('[AutofillBot] click-fallback error', e);
+          }
+        }
+        if (!el) {
+          console.warn('Selector not found:', selCandidate);
+          return { ok: false, reason: 'not-found', selector: selCandidate };
+        }
       }
 
       const debugInfo = { tag: el.tagName, id: el.id || null, class: el.className || null };
@@ -295,10 +481,11 @@
 
       if (action === 'click') {
         // enable if disabled (e.g., submit button)
-        try {
-          if (el.disabled) el.disabled = false;
-        } catch (e) {}
-        try { el.click(); } catch (e) { el.dispatchEvent(new MouseEvent('click', { bubbles: true })); }
+        try { if (el.disabled) el.disabled = false; } catch (e) {}
+        const ok = ensureClick(el);
+        if (!ok) {
+          try { el.dispatchEvent(new MouseEvent('click', { bubbles: true })); } catch (e) {}
+        }
         return { ok: true, debug: debugInfo };
       }
 
@@ -345,20 +532,47 @@
     }
   }
 
+  // Single unified runtime message listener — accepts both .actions and .fields
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-    if (!msg || msg.action !== 'fill') return;
+    if (!msg || msg.action !== 'fill') return false;
+    const actions = msg.actions || msg.fields || [];
     (async () => {
       const results = [];
-      for (const fld of msg.fields || []) {
+      for (const fld of actions) {
         const res = await performAction(fld);
         results.push({ field: fld, result: res });
-        // small delay between actions to allow UI updates
-        await new Promise((r) => setTimeout(r, 250));
+        await new Promise((r) => setTimeout(r, 200));
       }
-      // Optionally submit if configuration included a submit action
-      sendResponse({ ok: true, caseId: msg.caseId, results });
+      try { sendResponse({ ok: true, caseId: msg.caseId, results }); } catch (e) {}
+      try {
+        window.postMessage({ source: 'autofill-bot', event: 'completed', caseId: msg.caseId, results }, '*');
+        console.log('[AUTOFILL_RESULT]', JSON.stringify({ caseId: msg.caseId, results }));
+      } catch (e) {}
     })();
-    // indicates we'll send response asynchronously
     return true;
+  });
+
+  // Also listen for messages posted to window by page/controller (executeScript fallback).
+  window.addEventListener('message', (ev) => {
+    try {
+      const msg = ev && ev.data;
+      if (!msg || msg.source !== 'autofill-bot-controller') return;
+      // support { command: 'fill', actions, caseId }
+      if (msg.command === 'fill' && Array.isArray(msg.actions)) {
+        (async () => {
+          const results = [];
+          for (const fld of msg.actions) {
+            const res = await performAction(fld);
+            results.push({ field: fld, result: res });
+            await new Promise((r) => setTimeout(r, 250));
+          }
+          // notify the page controller
+          try {
+            window.postMessage({ source: 'autofill-bot', event: 'completed', caseId: msg.caseId, results }, '*');
+            console.log('[AUTOFILL_RESULT]', JSON.stringify({ caseId: msg.caseId, results }));
+          } catch (e) { console.warn('postMessage failed', e); }
+        })();
+      }
+    } catch (e) { /* ignore malformed messages */ }
   });
 })();
