@@ -7,3 +7,11 @@ __pycache__/
 */.*
 .*
 node_modules
+chrome-extension/configs/*
+android-app*
+game*
+go-api*
+go-backend*
+go-frontend*
+jenkins*
+k8s*
