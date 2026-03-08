@@ -21,7 +21,11 @@
   "content_scripts": [
     {
       "matches": ["<all_urls>", "https://e5489.jr-odekake.net/*"],
-      "js": ["contentScript.js"],
+      "js": [
+        "contentScript.utils.js",
+        "contentScript.state.js",
+        "contentScript.js"
+      ],
       "run_at": "document_end"
     }
   ]
