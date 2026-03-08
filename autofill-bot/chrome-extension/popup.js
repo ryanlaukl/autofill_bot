@@ -17,6 +17,18 @@
   function renderConfigs() {
     listEl.innerHTML = '';
     if (!configs.length) { listEl.textContent = '(no configs loaded)'; return; }
+    // Deterministic ordering: prefer solo, single, twin then alphabetical
+    var preferred = ['solo', 'single', 'twin'];
+    configs.sort(function(a, b) {
+      function rank(cfg) {
+        var name = String(cfg.name || cfg._sourceFile || '').toLowerCase();
+        for (var i = 0; i < preferred.length; i++) if (name.indexOf(preferred[i]) !== -1) return i;
+        return preferred.length;
+      }
+      var ra = rank(a), rb = rank(b);
+      if (ra !== rb) return ra - rb;
+      return String((a.name || a._sourceFile || '')).localeCompare(String(b.name || b._sourceFile || ''));
+    });
     configs.forEach(function(c, i) {
       var label = (c.name || c.url || ('config-' + i));
       var div = document.createElement('div');
@@ -51,7 +63,7 @@
           return fetch(chrome.runtime.getURL('configs/' + f))
             .then(function(r) { return r.ok ? r.json() : null; })
             .then(function(cfg) {
-              if (cfg) { configs.push(cfg); log('  + ' + (cfg.name || f)); }
+              if (cfg) { cfg._sourceFile = f; configs.push(cfg); log('  + ' + (cfg.name || f)); }
             })
             .catch(function(e) { log('  ! Error loading ' + f + ': ' + e.message); });
         });
