@@ -162,8 +162,24 @@
     pages.forEach(function(pageCfg) {
       chain = chain.then(function() {
         var name = pageCfg.name || pageCfg.url;
-        var preFields  = pageCfg.preActions  || pageCfg.actions || [];
+        // Support configs that use `actionList`.
+        // Prefer passing the full group objects through when available so
+        // `title`/`when` and other metadata are preserved for the content
+        // script. Fall back to legacy `preActions`/`postActions`/`actions`.
+        var preFields  = pageCfg.preActions || pageCfg.actions || [];
         var postFields = pageCfg.postActions || [];
+        var groupsToInject = null;
+        if (Array.isArray(pageCfg.actionList) && pageCfg.actionList.length) {
+          // If the config uses actionList, prefer to inject the entire groups
+          // (which include `title` and `when`) so the content script can
+          // handle waiting and group execution. Only use legacy flattening
+          // when actionList is not present or empty.
+          groupsToInject = pageCfg.actionList.slice();
+        } else if ((!preFields || !preFields.length) && Array.isArray(pageCfg.actionList) && pageCfg.actionList.length) {
+          preFields = pageCfg.actionList[0] && pageCfg.actionList[0].actions ? pageCfg.actionList[0].actions.slice() : [];
+          var rest = pageCfg.actionList.slice(1).map(function(g){ return Array.isArray(g.actions) ? g.actions : []; });
+          postFields = postFields.concat([].concat.apply([], rest));
+        }
         var tabId, initialUrl;
         log('[direct] Opening ' + name);
         return new Promise(function(res) { chrome.tabs.create({ url: pageCfg.url, active: true }, res); })
@@ -171,10 +187,16 @@
         .then(function(url) {
           initialUrl = url;
           log('[direct] Page loaded: ' + initialUrl);
-          return injectViaSend(tabId, preFields, name + '-pre');
+          // If groups are provided, inject them directly so their `when`
+          // and `title` metadata are preserved and handled by the content
+          // script. Otherwise inject legacy preFields.
+          return injectViaSend(tabId, groupsToInject || preFields, name + (groupsToInject ? '-groups' : '-pre'));
         })
         .then(function(r) {
           log('[direct] pre-actions: ' + JSON.stringify(r));
+          // If we injected groups initially, they will internally wait for
+          // navigation/selectors as needed, so skip the post-inject logic.
+          if (groupsToInject) return;
           if (!postFields.length) return;
           log('[direct] Waiting for navigation...');
           return waitForNavPop(tabId, initialUrl, 90000)
@@ -222,10 +244,19 @@
       var tabUrl = tabs[0].url;
       var preFields  = pageCfg.preActions  || pageCfg.actions || [];
       var postFields = pageCfg.postActions || [];
+      var groupsToInject = null;
+      if (Array.isArray(pageCfg.actionList) && pageCfg.actionList.length) {
+        groupsToInject = pageCfg.actionList.slice();
+      } else if ((!preFields || !preFields.length) && Array.isArray(pageCfg.actionList) && pageCfg.actionList.length) {
+        preFields = pageCfg.actionList[0] && pageCfg.actionList[0].actions ? pageCfg.actionList[0].actions.slice() : [];
+        var rest = pageCfg.actionList.slice(1).map(function(g){ return Array.isArray(g.actions) ? g.actions : []; });
+        postFields = postFields.concat([].concat.apply([], rest));
+      }
       log('Injecting pre-actions...');
-      injectViaSend(tabId, preFields, name + '-pre')
+      injectViaSend(tabId, groupsToInject || preFields, name + (groupsToInject ? '-groups' : '-pre'))
       .then(function(r) {
         log('pre-actions: ' + JSON.stringify(r));
+        if (groupsToInject) { log('Done (groups injected).'); return; }
         if (!postFields.length) { log('Done (no post-actions).'); return; }
         log('Waiting for navigation from active tab...');
         return waitForNavPop(tabId, tabUrl, 90000)

@@ -137,8 +137,6 @@ chrome.runtime.onMessage.addListener(function(msg, sender, sendResponse) {
       pages.forEach(function(pageCfg) {
         chain = chain.then(function() {
           var name = pageCfg.name || pageCfg.url || 'page';
-          var preFields  = pageCfg.preActions  || pageCfg.actions || [];
-          var postFields = pageCfg.postActions || [];
           var tabId;
           var initialUrl;
 
@@ -151,35 +149,94 @@ chrome.runtime.onMessage.addListener(function(msg, sender, sendResponse) {
           .then(function(url) {
             initialUrl = url;
             console.log('[bg]', name, 'loaded at', initialUrl);
-            return injectActions(tabId, preFields, name + '-pre');
-          })
-          .then(function(preResult) {
-            console.log('[bg]', name, 'pre-actions sent:', JSON.stringify(preResult));
-            if (!postFields.length) return { pre: preResult, post: null };
-            console.log('[bg]', name, 'waiting for navigation from', initialUrl);
-            return waitForNavigation(tabId, initialUrl, 90000)
-            .then(function(navResult) {
-              console.log('[bg]', name, 'navigation:', JSON.stringify(navResult));
-              if (navResult.timedOut) {
-                console.warn('[bg]', name, 'nav timed out, skipping post-actions');
-                return { pre: preResult, post: { ok: false, reason: 'nav-timeout' } };
+
+            // If the config provides an `actionList`, treat it as a sequence of
+            // grouped actions that should be executed when each group's `when`
+            // condition (urlIncludes / selector / title) is satisfied.
+            if (Array.isArray(pageCfg.actionList) && pageCfg.actionList.length) {
+              // helper: execute a waiting function inside the tab to observe
+              // selector/url/title conditions and resolve when matched.
+              function waitForGroupCondition(tabId, group, timeoutMs) {
+                timeoutMs = timeoutMs || 60000;
+                try {
+                  return new Promise(function(resolve) {
+                    chrome.scripting.executeScript({
+                      target: { tabId: tabId },
+                      func: function(when, pageTitlePrefix, tms) {
+                        return new Promise(function(res) {
+                          try {
+                            var start = Date.now();
+                            function checkNow() {
+                              try {
+                                if (when && when.urlIncludes) {
+                                  if ((location.href || '').toLowerCase().indexOf(String(when.urlIncludes || '').toLowerCase()) !== -1) return res({ ok: true, why: 'url' });
+                                }
+                                if (when && when.selector) {
+                                  try { if (document.querySelector(when.selector)) return res({ ok: true, why: 'selector' }); } catch(e) {}
+                                }
+                                if (pageTitlePrefix) {
+                                  try { if ((document.title || '').indexOf(pageTitlePrefix) === 0) return res({ ok: true, why: 'title' }); } catch(e) {}
+                                }
+                                if (Date.now() - start > (tms || 60000)) return res({ ok: false, reason: 'timeout' });
+                              } catch (e) {}
+                              setTimeout(checkNow, 250);
+                            }
+                            checkNow();
+                          } catch (err) { res({ ok: false, reason: String(err) }); }
+                        });
+                      },
+                      args: [group.when || {}, group.pageTitlePrefix || group.title || (group.when && group.when.pageTitlePrefix) || '', timeoutMs]
+                    }, function(results) {
+                      try {
+                        if (!results || !results.length) return resolve({ ok: false, reason: 'no-result' });
+                        resolve(results[0] && results[0].result ? results[0].result : { ok: false, reason: 'no-result' });
+                      } catch (e) { resolve({ ok: false, reason: String(e) }); }
+                    });
+                  });
+                } catch (e) {
+                  return Promise.resolve({ ok: false, reason: 'exec-failed' });
+                }
               }
-              // Small settle wait for new page content script
-              return new Promise(function(r) { setTimeout(r, 1000); })
-              .then(function() { return injectActions(tabId, postFields, name + '-post'); })
-              .then(function(postResult) {
-                console.log('[bg]', name, 'post-actions sent:', JSON.stringify(postResult));
-                return { pre: preResult, post: postResult };
+
+              // iterate groups sequentially
+              var seq = Promise.resolve();
+              pageCfg.actionList.forEach(function(group, idx) {
+                seq = seq.then(function() {
+                  var timeout = (group && group.when && group.when.timeout) ? group.when.timeout : 60000;
+                  console.log('[bg] waiting for group', name, idx);
+                  return waitForGroupCondition(tabId, group, timeout)
+                  .then(function(condRes) {
+                    console.log('[bg] group.condition', name, idx, condRes);
+                    var actionsToSend = (group && Array.isArray(group.actions) && group.actions.length) ? [group] : [];
+                    if (!actionsToSend.length) return { ok: false, reason: 'no-actions' };
+                    console.log('[bg] injecting group', name, idx);
+                    return injectActions(tabId, actionsToSend, name + '-g' + idx)
+                    .then(function(injRes) {
+                      console.log('[bg] group.injected', name, idx, injRes);
+                      return new Promise(function(r) { setTimeout(r, 500); }).then(function() { return injRes; });
+                    });
+                  })
+                  .catch(function(e) {
+                    console.warn('[bg] group.error', name, idx, String(e));
+                    return { ok: false, error: String(e) };
+                  });
+                });
               });
-            });
+
+              return seq.then(function() { return { ok: true, mode: 'groups' }; });
+            }
+
+            // Legacy fallback: if no actionList provided, send flat actions array
+            var actions = pageCfg.actions || [];
+            return injectActions(tabId, actions, name + '-actions');
           })
-          .then(function(r) {
-            results.push({ page: name, pre: r.pre, post: r.post });
+          .then(function(res) {
+            results.push({ page: name, result: res });
             if (!keepOpen && tabId) { try { chrome.tabs.remove(tabId); } catch(e) {} }
           })
           .catch(function(e) {
-            console.error('[bg] Error for', name, e.message);
-            results.push({ page: name, error: e.message });
+            console.error('[bg] Error for', name, e && e.message ? e.message : e);
+            results.push({ page: name, error: e && e.message ? e.message : String(e) });
           });
         });
       });

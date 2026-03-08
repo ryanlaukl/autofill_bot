@@ -68,9 +68,223 @@
   // Ensure URL hooks are active so we can rely on event-driven URL detection
   try { hookUrlChange(); } catch (e) {}
 
+  // Persistent logging: send console logs to background for long-term storage
+  (function setupPersistentLogging() {
+    try {
+      const origLog = console.log.bind(console);
+      const origWarn = console.warn.bind(console);
+      const origError = console.error.bind(console);
+      function send(level, args) {
+        try {
+          const msg = Array.from(args).map(a => {
+            try { return (typeof a === 'string') ? a : JSON.stringify(a); } catch (e) { return String(a); }
+          }).join(' ');
+          chrome.runtime.sendMessage({ command: 'appendLog', entry: { level: level, msg: msg, ts: Date.now(), href: location.href } }, function() {});
+        } catch (e) {}
+      }
+      console.log = function() { send('log', arguments); origLog.apply(console, arguments); };
+      console.warn = function() { send('warn', arguments); origWarn.apply(console, arguments); };
+      console.error = function() { send('error', arguments); origError.apply(console, arguments); };
+    } catch (e) { /* fail silently if console cannot be overridden */ }
+  })();
+
+  // Global tracking to avoid re-running the same grouped action after navigation
+  // load persisted completed groups from sessionStorage to survive page reloads
+  try {
+    const raw = sessionStorage.getItem('autofill_completed_v1');
+    window.__autofill_completed = raw ? JSON.parse(raw) : {};
+  } catch (e) {
+    window.__autofill_completed = {};
+  }
+  // load persisted completed individual actions
+  try {
+    const rawA = sessionStorage.getItem('autofill_completed_actions_v1');
+    window.__autofill_completed_actions = rawA ? JSON.parse(rawA) : {};
+  } catch (e) {
+    window.__autofill_completed_actions = {};
+  }
+  console.log('[AutofillBot] loaded persisted completed groups:', Object.keys(window.__autofill_completed||{}).length);
+  let __autofill_currentCaseId = null;
+    let __autofill_currentGroupKey = null;
   async function performAction(field) {
-    console.log('[AutofillBot] Running action:', field.action, field);
+    console.log('[AutofillBot] Running action:', field.action, field, 'groupKey=', __autofill_currentGroupKey, 'caseId=', __autofill_currentCaseId);
     const { action, selector, value, name } = field;
+
+    // helper: normalize selector(s)
+    function normSelLocal(s) {
+      if (!s) return '';
+      if (Array.isArray(s)) return s.slice().map(String).sort().join('||');
+      return String(s);
+    }
+
+    // build deterministic per-action key so each action runs once across navigations
+    let actionKey = null;
+    const isGroup = ((!action || action === 'group' || action === 'page') && Array.isArray(field.actions));
+    if (!isGroup) {
+      // priority: explicit `id` in config, then parent-group + index, then top-level index with caseId
+      try {
+        if (field.id) {
+          actionKey = 'id:' + String(field.id);
+        } else if (field.__autofill_parentGroupKey) {
+          actionKey = String(field.__autofill_parentGroupKey) + '::idx:' + String(field.__autofill_groupIndex) + '::act:' + String(action || '') + '::sel:' + normSelLocal(field.selector || field.optionSelector || field.clickSelector);
+        } else {
+          const topIdx = (field.__autofill_top_index !== undefined && field.__autofill_top_index !== null) ? String(field.__autofill_top_index) : 'noidx';
+          const pageId = (typeof location !== 'undefined' && location && location.pathname) ? String(location.pathname) : 'nopage';
+          actionKey = String(__autofill_currentCaseId || 'global') + '::page:' + pageId + '::top::idx:' + topIdx + '::act:' + String(action || '') + '::sel:' + normSelLocal(field.selector || field.optionSelector || field.clickSelector);
+        }
+      } catch (e) { actionKey = null; }
+      if (actionKey && window.__autofill_completed_actions && window.__autofill_completed_actions[actionKey]) {
+        console.log('[AutofillBot] action skipped (already completed):', actionKey, field);
+        return { ok: true, skipped: true, actionKey };
+      }
+    }
+
+    // wrap the original logic so we can persist action completion after it finishes
+    const exec = async () => {
+    // Support config-driven grouped/page actions of the form:
+    // { when: { urlIncludes: 'route-search' }, actions: [ ... ] }
+    // or { action: 'group', when: {...}, actions: [...] }
+    if (isGroup) {
+      const when = field.when || {};
+
+      // Build a stable group key so we can mark it completed and skip re-runs
+      const caseId = (__autofill_currentCaseId || 'global');
+      const whenKey = JSON.stringify(when || {});
+      function normSel(s) {
+        if (!s) return '';
+        if (Array.isArray(s)) return s.slice().map(String).sort().join('||');
+        return String(s);
+      }
+      const actionsKey = Array.isArray(field.actions) ? field.actions.map(a => {
+        return JSON.stringify({ action: a.action || '', selector: normSel(a.selector||a.optionSelector), value: a.value || null });
+      }).join('||') : '';
+      const groupKey = caseId + '::' + whenKey + '::' + actionsKey;
+      if (window.__autofill_completed[groupKey]) {
+        console.log('[AutofillBot] group skipped (already completed):', groupKey, when);
+        return { ok: true, skipped: true, reason: 'already-completed', groupKey };
+      }
+
+      console.log('[AutofillBot] group starting:', groupKey, when);
+      __autofill_currentGroupKey = groupKey;
+
+      // Only run the group if the 'when' condition already matches the current page.
+      // Do NOT wait for the URL or selector to appear later — that causes pre-actions
+      // to run on subsequent pages. The config should place actions on the page
+      // where they are expected to run.
+      if (when.urlIncludes) {
+        try {
+          const want = String(when.urlIncludes || '').toLowerCase();
+          const href = (location.href || '').toLowerCase();
+          if (!want || href.indexOf(want) === -1) {
+            console.log('[AutofillBot] group skipped (when.urlIncludes not present on this page):', groupKey, when.urlIncludes, 'href=', location.href);
+            return { ok: false, reason: 'when-url-mismatch', want: when.urlIncludes };
+          }
+        } catch (e) {
+          console.warn('[AutofillBot] invalid when.urlIncludes', when.urlIncludes, e);
+          return { ok: false, reason: 'when-url-invalid', error: String(e) };
+        }
+      }
+      if (when.selector) {
+        try {
+          if (!document.querySelector(when.selector)) {
+            console.log('[AutofillBot] group skipped (when.selector not found on this page):', groupKey, when.selector);
+            return { ok: false, reason: 'when-selector-missing', selector: when.selector };
+          }
+        } catch (e) {
+          console.warn('[AutofillBot] invalid when.selector', when.selector, e);
+          return { ok: false, reason: 'when-selector-invalid', error: String(e) };
+        }
+      }
+
+      const results = [];
+      for (let i = 0; i < field.actions.length; i++) {
+        const a = field.actions[i];
+        try { a.__autofill_parentGroupKey = groupKey; a.__autofill_parentWhenKey = whenKey; a.__autofill_groupIndex = i; } catch (e) {}
+        const res = await performAction(a);
+        results.push(res);
+        await new Promise((r) => setTimeout(r, field.delayBetweenActions || 200));
+      }
+
+      // mark group completed so future runs won't re-execute it (persist to sessionStorage)
+      try {
+        window.__autofill_completed[groupKey] = true;
+        sessionStorage.setItem('autofill_completed_v1', JSON.stringify(window.__autofill_completed));
+      } catch (e) { console.warn('[AutofillBot] failed to persist completed state', e); }
+      __autofill_currentGroupKey = null;
+      return { ok: true, nested: results, groupKey };
+    }
+    // Direct shorthand: support { action: 'batch_fill', values: {...} }
+    if (action === 'batch_fill' || action === 'batchFill' || action === 'batch-fill') {
+      return await performAction({ action: 'fill_passenger_info', values: field.values || {} });
+    }
+    // Generic composite entry (backcompat): support { action: 'action', task: 'batch_fill', values: {...} }
+    if (action === 'action') {
+      const task = field.task || field.type || field.subAction || field.actionType || '';
+      if (task === 'batch_fill' || task === 'batchFill' || task === 'batch-fill') {
+        // delegate to the existing fill_passenger_info implementation for backward-compat
+        return await performAction({ action: 'fill_passenger_info', values: field.values || {} });
+      }
+      // If provided an array of nested actions, execute them sequentially
+      if (Array.isArray(field.actions)) {
+        const results = [];
+        for (const a of field.actions) {
+          // ensure each nested action has an action name
+          const res = await performAction(a);
+          results.push(res);
+        }
+        return { ok: true, nested: results };
+      }
+    }
+    // Composite action: fill passenger information (driven entirely by config)
+    if (action === 'fill_passenger_info') {
+      try {
+        const vals = field.values || {};
+        // selectors must be provided in the config (no site-specific defaults)
+        const sels = field.selectors || {};
+
+        const firstSel = sels.firstName || sels.first || sels.givenName || null;
+        const lastSel = sels.lastName || sels.last || sels.familyName || null;
+        const emailSel = sels.email || sels.address || null;
+        const emailConfirmSel = sels.emailConfirm || sels.email_confirm || null;
+        const agreementSel = sels.agreement || sels.agreementCheckbox || null;
+        const submitSel = sels.submit || sels.submitButton || null;
+
+        // If no selectors provided for any field, fail early so caller can supply a config
+        if (!firstSel && !lastSel && !emailSel && !agreementSel && !submitSel) {
+          return { ok: false, reason: 'selectors-missing', detail: 'fill_passenger_info requires selectors in config' };
+        }
+
+        if (firstSel) {
+          await performAction({ action: 'waitForSelector', selector: firstSel, timeout: 8000 }).catch(() => null);
+          await performAction({ action: 'fill', selector: firstSel, value: vals.firstName || vals.first || '' });
+        }
+        if (lastSel) {
+          await performAction({ action: 'waitForSelector', selector: lastSel, timeout: 8000 }).catch(() => null);
+          await performAction({ action: 'fill', selector: lastSel, value: vals.lastName || vals.last || '' });
+        }
+        if (emailSel) {
+          await performAction({ action: 'waitForSelector', selector: emailSel, timeout: 8000 }).catch(() => null);
+          await performAction({ action: 'fill', selector: emailSel, value: vals.email || vals.address || '' });
+        }
+        if (emailConfirmSel) {
+          await performAction({ action: 'waitForSelector', selector: emailConfirmSel, timeout: 8000 }).catch(() => null);
+          await performAction({ action: 'fill', selector: emailConfirmSel, value: vals.emailConfirm || vals.email_confirm || vals.email || '' });
+        }
+        if (agreementSel) {
+          await performAction({ action: 'waitForSelector', selector: agreementSel, timeout: 8000 }).catch(() => null);
+          await performAction({ action: 'click', selector: agreementSel });
+        }
+        if (submitSel) {
+          await performAction({ action: 'waitForSelector', selector: submitSel, timeout: 8000 }).catch(() => null);
+          await performAction({ action: 'click', selector: submitSel });
+        }
+
+        return { ok: true };
+      } catch (e) {
+        console.warn('[AutofillBot] fill_passenger_info failed', e);
+        return { ok: false, reason: 'fill-passenger-failed', error: String(e) };
+      }
+    }
     // Custom action: choose_option (generic)
     if (action === 'choose_option') {
       const {
@@ -287,7 +501,7 @@
                 el = founds[0];
               }
             }
-            // try direct attribute selector search (common case input[name="sewerage1_1"][value="4110040"])
+            // try direct attribute selector search (use exact attribute selector from config)
             if (!el && selStr && selStr.indexOf('[') !== -1) {
               try {
                 const q = selStr;
@@ -530,15 +744,32 @@
       console.error('performAction error', err, field);
       return { ok: false, reason: err.message };
     }
+    };
+
+    // execute and persist completion for non-group actions
+    const result = await exec();
+    if (actionKey && result && result.ok) {
+      try {
+        window.__autofill_completed_actions = window.__autofill_completed_actions || {};
+        window.__autofill_completed_actions[actionKey] = true;
+        sessionStorage.setItem('autofill_completed_actions_v1', JSON.stringify(window.__autofill_completed_actions));
+        console.log('[AutofillBot] persisted action completion:', actionKey);
+      } catch (e) { console.warn('[AutofillBot] failed to persist action key', e); }
+    }
+    return result;
   }
 
   // Single unified runtime message listener — accepts both .actions and .fields
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (!msg || msg.action !== 'fill') return false;
+    try { __autofill_currentCaseId = msg.caseId || ('case-' + Date.now()); } catch (e) { __autofill_currentCaseId = 'case-' + Date.now(); }
+    console.log('[AutofillBot] received fill message, caseId=', __autofill_currentCaseId);
     const actions = msg.actions || msg.fields || [];
     (async () => {
       const results = [];
-      for (const fld of actions) {
+      for (let i = 0; i < actions.length; i++) {
+        const fld = actions[i];
+        try { fld.__autofill_top_index = i; } catch (e) {}
         const res = await performAction(fld);
         results.push({ field: fld, result: res });
         await new Promise((r) => setTimeout(r, 200));
@@ -559,9 +790,13 @@
       if (!msg || msg.source !== 'autofill-bot-controller') return;
       // support { command: 'fill', actions, caseId }
       if (msg.command === 'fill' && Array.isArray(msg.actions)) {
+        try { __autofill_currentCaseId = msg.caseId || ('case-' + Date.now()); } catch (e) { __autofill_currentCaseId = 'case-' + Date.now(); }
+        console.log('[AutofillBot] window message fill, caseId=', __autofill_currentCaseId);
         (async () => {
           const results = [];
-          for (const fld of msg.actions) {
+          for (let i = 0; i < msg.actions.length; i++) {
+            const fld = msg.actions[i];
+            try { fld.__autofill_top_index = i; } catch (e) {}
             const res = await performAction(fld);
             results.push({ field: fld, result: res });
             await new Promise((r) => setTimeout(r, 250));
