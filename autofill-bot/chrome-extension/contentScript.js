@@ -40,6 +40,11 @@
       try {
         actionKey = JSON.stringify({ action: action || '', selector: normSelLocal(field.selector || field.optionSelector || field.clickSelector), value: field.value || null, name: field.name || null });
       } catch (e) { actionKey = null; }
+      // If we're currently executing a group, scope the action key to that group so
+      // the same action selector in a different group won't be treated as already-completed.
+      try {
+        if (actionKey && __autofill_currentGroupKey) actionKey = __autofill_currentGroupKey + '::' + actionKey;
+      } catch (e) {}
       if (actionKey && window.__autofill_completed_actions && window.__autofill_completed_actions[actionKey]) {
         console.log('[AutofillBot] action skipped (already completed):', actionKey, field);
         try { sendLog({ level: 'info', evt: 'action.skipped', actionKey: actionKey, name: name || null, action: action || null }); } catch (e) {}
@@ -693,37 +698,6 @@
       if (action === 'click') {
         // enable if disabled (e.g., submit button)
         try { if (el.disabled) el.disabled = false; } catch (e) {}
-
-        // Robust handling for checkboxes/radios: click associated label if present,
-        // set checked state, dispatch input/change, then fallback to a real click.
-        try {
-          const tag = (el.tagName || '').toLowerCase();
-          const type = (el.type || '').toLowerCase();
-          if (tag === 'input' && (type === 'checkbox' || type === 'radio')) {
-            let label = null;
-            try {
-              if (el.id) label = document.querySelector('label[for="' + el.id + '"]') || null;
-            } catch (e) { label = null; }
-            if (!label) {
-              let p = el;
-              while (p && p.parentElement) {
-                p = p.parentElement;
-                if (p && p.tagName && p.tagName.toLowerCase() === 'label') { label = p; break; }
-              }
-            }
-            if (label) {
-              try { label.click(); } catch (e) { try { label.dispatchEvent(new MouseEvent('click', { bubbles: true })); } catch (e2) {} }
-            }
-            try { el.checked = true; } catch (e) {}
-            try { el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); } catch (e) {}
-            const ok2 = ensureClick(el);
-            if (!ok2) {
-              try { el.dispatchEvent(new MouseEvent('click', { bubbles: true })); } catch (e) {}
-            }
-            return { ok: true, debug: debugInfo };
-          }
-        } catch (e) {}
-
         const ok = ensureClick(el);
         if (!ok) {
           try { el.dispatchEvent(new MouseEvent('click', { bubbles: true })); } catch (e) {}
