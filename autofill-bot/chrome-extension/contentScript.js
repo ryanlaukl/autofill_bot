@@ -295,7 +295,22 @@
       if (!clickTarget) clickTarget = targetOption.querySelector('input[type="radio"][name]') || targetOption.querySelector('input[type="radio"]');
       if (!clickTarget) clickTarget = targetOption.querySelector('label') || targetOption;
 
+      // If the configured flag `skipClickIfAlreadySelected` is set, and the
+      // target radio is already checked, skip clicking the radio/label and
+      // directly click the confirm button. This keeps the behavior in code
+      // while letting configs opt into the shortcut.
       try {
+        const radio = (clickTarget && clickTarget.tagName && clickTarget.tagName.toLowerCase() === 'input' && clickTarget.type === 'radio') ? clickTarget : (targetOption.querySelector('input[type="radio"]') || null);
+        if (radio && radio.checked && field.skipClickIfAlreadySelected) {
+          try {
+            if (confirmSelector) {
+              const confirmBtn = document.querySelector(confirmSelector);
+              if (confirmBtn) { try { confirmBtn.click(); } catch (e) { confirmBtn.dispatchEvent(new MouseEvent('click', { bubbles: true })); } }
+            }
+          } catch (e) {}
+          return { ok: true, picked: 'already-checked-skip-click', optionCount: options.length };
+        }
+
         // If the clickTarget is a label, prefer clicking the label (triggers UI handlers)
         if (clickTarget && clickTarget.tagName && clickTarget.tagName.toLowerCase() === 'label') {
           try { clickTarget.click(); } catch (e) { clickTarget.dispatchEvent(new MouseEvent('click', { bubbles: true })); }
@@ -368,6 +383,21 @@
         window.addEventListener('autofill-url-change', onUrl);
       });
     }
+
+      // Wait until the element exists and is enabled (not disabled)
+      if (action === 'waitForEnabled') {
+        const sel = String(selector || field.selector || '');
+        const timeoutMs = field.timeout || 10000;
+        const startTs = Date.now();
+        while (Date.now() - startTs < timeoutMs) {
+          try {
+            const el = document.querySelector(sel);
+            if (el && !el.disabled) return { ok: true, selector: sel };
+          } catch (e) {}
+          await new Promise(r => setTimeout(r, 200));
+        }
+        return { ok: false, reason: 'not-enabled', selector: sel };
+      }
 
     // From here on we expect an element selector for DOM actions
     let selCandidate = selector;
@@ -663,6 +693,37 @@
       if (action === 'click') {
         // enable if disabled (e.g., submit button)
         try { if (el.disabled) el.disabled = false; } catch (e) {}
+
+        // Robust handling for checkboxes/radios: click associated label if present,
+        // set checked state, dispatch input/change, then fallback to a real click.
+        try {
+          const tag = (el.tagName || '').toLowerCase();
+          const type = (el.type || '').toLowerCase();
+          if (tag === 'input' && (type === 'checkbox' || type === 'radio')) {
+            let label = null;
+            try {
+              if (el.id) label = document.querySelector('label[for="' + el.id + '"]') || null;
+            } catch (e) { label = null; }
+            if (!label) {
+              let p = el;
+              while (p && p.parentElement) {
+                p = p.parentElement;
+                if (p && p.tagName && p.tagName.toLowerCase() === 'label') { label = p; break; }
+              }
+            }
+            if (label) {
+              try { label.click(); } catch (e) { try { label.dispatchEvent(new MouseEvent('click', { bubbles: true })); } catch (e2) {} }
+            }
+            try { el.checked = true; } catch (e) {}
+            try { el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); } catch (e) {}
+            const ok2 = ensureClick(el);
+            if (!ok2) {
+              try { el.dispatchEvent(new MouseEvent('click', { bubbles: true })); } catch (e) {}
+            }
+            return { ok: true, debug: debugInfo };
+          }
+        } catch (e) {}
+
         const ok = ensureClick(el);
         if (!ok) {
           try { el.dispatchEvent(new MouseEvent('click', { bubbles: true })); } catch (e) {}
