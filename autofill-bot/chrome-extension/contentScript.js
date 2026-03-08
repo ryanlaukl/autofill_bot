@@ -105,14 +105,66 @@
     }
     // Direct shorthand: support { action: 'batch_fill', values: {...} }
     if (action === 'batch_fill' || action === 'batchFill' || action === 'batch-fill') {
-      return await performAction({ action: 'fill_passenger_info', values: field.values || {} });
+      try {
+        // Support two schemas: 1) explicit `fields` array, 2) legacy `selectors` + `values` map
+        const entries = [];
+        if (Array.isArray(field.fields) && field.fields.length) {
+          entries.push(...field.fields);
+        } else if (field.selectors && typeof field.selectors === 'object') {
+          const sels = field.selectors || {};
+          const vals = field.values || {};
+          for (const key of Object.keys(sels)) {
+            entries.push({ selector: sels[key], value: vals[key], name: key });
+          }
+        } else if (field.map && typeof field.map === 'object') {
+          for (const k of Object.keys(field.map)) entries.push(Object.assign({ name: k }, field.map[k]));
+        }
+
+        const results = [];
+        for (const e of entries) {
+          const sel = e.selector || e.sel || null;
+          if (!sel) { results.push({ ok: false, reason: 'missing-selector', entry: e }); continue; }
+          await performAction({ action: 'waitForSelector', selector: sel, timeout: field.timeout || 8000 }).catch(() => null);
+          // Try to inspect element to decide whether to fill or click/select
+          let el = null;
+          try { el = document.querySelector(sel); } catch (err) { el = null; }
+          const explicit = (e.action || e.type || null);
+          if (explicit) {
+            results.push(await performAction({ action: explicit, selector: sel, value: e.value }));
+            continue;
+          }
+          try {
+            if (el) {
+              const tag = (el.tagName || '').toLowerCase();
+              const inputType = (el.type || '').toLowerCase();
+              if (tag === 'select') {
+                results.push(await performAction({ action: 'select', selector: sel, value: e.value }));
+                continue;
+              }
+              if (tag === 'input' && (inputType === 'checkbox' || inputType === 'radio')) {
+                results.push(await performAction({ action: 'click', selector: sel }));
+                continue;
+              }
+            }
+          } catch (err) { /* ignore element inspection errors */ }
+          // Heuristic: if no value provided, click; otherwise fill
+          if (e.value === undefined || e.value === null) {
+            results.push(await performAction({ action: 'click', selector: sel }));
+          } else {
+            results.push(await performAction({ action: 'fill', selector: sel, value: e.value }));
+          }
+        }
+        return { ok: true, results };
+      } catch (err) {
+        return { ok: false, reason: 'batch_fill-failed', error: String(err) };
+      }
     }
     // Generic composite entry (backcompat): support { action: 'action', task: 'batch_fill', values: {...} }
     if (action === 'action') {
       const task = field.task || field.type || field.subAction || field.actionType || '';
       if (task === 'batch_fill' || task === 'batchFill' || task === 'batch-fill') {
-        // delegate to the existing fill_passenger_info implementation for backward-compat
-        return await performAction({ action: 'fill_passenger_info', values: field.values || {} });
+        // delegate to the generic batch_fill handler (supports legacy selectors+values)
+        return await performAction(Object.assign({ action: 'batch_fill' }, { fields: field.fields, selectors: field.selectors, values: field.values, map: field.map, timeout: field.timeout }));
       }
       // If provided an array of nested actions, execute them sequentially
       if (Array.isArray(field.actions)) {
@@ -183,80 +235,93 @@
         confirmSelector,
         scoringRules = []
       } = field;
-      console.log('[AutofillBot] choose_option: optionSelector:', optionSelector);
+      // Collect option container elements
       const options = Array.from(document.querySelectorAll(optionSelector || ''));
-      // fallback: if no option elements found, try to detect radio inputs directly
+      // If no option containers found, try to fall back to radios matching clickSelector
       if (options.length === 0 && clickSelector) {
         try {
           const radios = Array.from(document.querySelectorAll(clickSelector));
           if (radios.length === 1) {
-            // single radio present - click it and confirm
             try { radios[0].click(); } catch (e) { radios[0].dispatchEvent(new MouseEvent('click', { bubbles: true })); }
-            if (confirmSelector) {
-              const confirmBtn = document.querySelector(confirmSelector);
-              if (confirmBtn) { try { confirmBtn.click(); } catch (e) { confirmBtn.dispatchEvent(new MouseEvent('click', { bubbles: true })); } }
-            }
+            if (confirmSelector) { const confirmBtn = document.querySelector(confirmSelector); if (confirmBtn) { try { confirmBtn.click(); } catch (e) { confirmBtn.dispatchEvent(new MouseEvent('click', { bubbles: true })); } } }
             return { ok: true, picked: 'single-radio-fallback', optionCount: 0 };
           }
-          // if any radio is already checked, just confirm
           const checked = radios.find(r => r.checked);
           if (checked) {
-            if (confirmSelector) {
-              const confirmBtn = document.querySelector(confirmSelector);
-              if (confirmBtn) { try { confirmBtn.click(); } catch (e) { confirmBtn.dispatchEvent(new MouseEvent('click', { bubbles: true })); } }
-            }
+            if (confirmSelector) { const confirmBtn = document.querySelector(confirmSelector); if (confirmBtn) { try { confirmBtn.click(); } catch (e) { confirmBtn.dispatchEvent(new MouseEvent('click', { bubbles: true })); } } }
             return { ok: true, picked: 'existing-checked-radio', optionCount: radios.length };
           }
-        } catch (e) {
-          console.warn('[AutofillBot] choose_option: fallback radios check failed', e);
-        }
+        } catch (e) { console.warn('[AutofillBot] choose_option: fallback radios check failed', e); }
       }
-      console.log('[AutofillBot] choose_option: found options:', options.length);
-      let scoredOptions = [];
-      for (const option of options) {
-        console.log('[AutofillBot] choose_option: scoring option:', option);
+
+      // Score option containers using provided scoringRules (entirely config-driven)
+      let scored = [];
+      for (const optionEl of options) {
         let score = 0;
-        let ruleMatches = [];
-        for (const rule of scoringRules) {
-          console.log('[AutofillBot] choose_option: scoring rule:', rule);
-          let match = false;
-          if (rule.selector) {
-            const el = option.querySelector(rule.selector);
-            console.log('[AutofillBot] choose_option: rule selector result:', el);
+        const matches = [];
+        for (const rule of scoringRules || []) {
+          try {
+            if (!rule || !rule.selector) continue;
+            const el = optionEl.querySelector(rule.selector);
             if (el) {
               if (rule.attribute && rule.value !== undefined) {
-                if (el.getAttribute(rule.attribute) === rule.value) match = true;
+                if (el.getAttribute(rule.attribute) === rule.value) { score += (rule.priority || 1); matches.push(rule); }
               } else {
-                match = true;
+                score += (rule.priority || 1); matches.push(rule);
               }
             }
-          }
-          if (match) {
-            score += rule.priority || 1;
-            ruleMatches.push(rule);
-          }
+          } catch (e) {}
         }
-        if (score > 0) scoredOptions.push({ option, score, ruleMatches });
+        scored.push({ optionEl, score, matches });
       }
-      scoredOptions.sort((a, b) => b.score - a.score);
-      console.log('[AutofillBot] choose_option: scoredOptions:', scoredOptions);
-      // If no scoring rules matched but options exist, pick the first option as a sensible default
-      const targetOption = (scoredOptions.length ? scoredOptions[0].option : (options.length ? options[0] : null));
-      if (targetOption) {
-        const clickTarget = clickSelector ? targetOption.querySelector(clickSelector) : targetOption;
-        console.log('[AutofillBot] choose_option: clickTarget:', clickTarget);
-        if (clickTarget) {
-          clickTarget.click();
-          if (confirmSelector) {
-            const confirmBtn = document.querySelector(confirmSelector);
-            console.log('[AutofillBot] choose_option: confirmBtn:', confirmBtn);
-            if (confirmBtn) confirmBtn.click();
-          }
-          return { ok: true, picked: scoredOptions[0].ruleMatches.map(r => r.value || r.selector).join(','), option: targetOption.outerHTML };
+
+      // Prefer highest score; if all zero, pick first option element
+      scored.sort((a, b) => b.score - a.score);
+      const chosen = (scored.length ? scored[0] : null);
+      const targetOption = chosen && (chosen.optionEl) ? chosen.optionEl : (options.length ? options[0] : null);
+      if (!targetOption) return { ok: false, reason: 'no-options-found', optionsCount: options.length };
+
+      // Determine click target inside the chosen option container.
+      // Strategy (in order):
+      // 1) targetOption.querySelector(clickSelector)
+      // 2) input[type=radio][name] inside targetOption
+      // 3) any input[type=radio] inside targetOption
+      // 4) label inside targetOption
+      // 5) targetOption itself
+      let clickTarget = null;
+      if (clickSelector) {
+        try { clickTarget = targetOption.querySelector(clickSelector); } catch (e) { clickTarget = null; }
+      }
+      if (!clickTarget) clickTarget = targetOption.querySelector('input[type="radio"][name]') || targetOption.querySelector('input[type="radio"]');
+      if (!clickTarget) clickTarget = targetOption.querySelector('label') || targetOption;
+
+      try {
+        // If the clickTarget is a label, prefer clicking the label (triggers UI handlers)
+        if (clickTarget && clickTarget.tagName && clickTarget.tagName.toLowerCase() === 'label') {
+          try { clickTarget.click(); } catch (e) { clickTarget.dispatchEvent(new MouseEvent('click', { bubbles: true })); }
+        } else if (clickTarget) {
+          try { clickTarget.click(); } catch (e) { try { clickTarget.dispatchEvent(new MouseEvent('click', { bubbles: true })); } catch (e2) {} }
         }
-      }
-      console.warn('[AutofillBot] choose_option: No option selected. Options found:', options.length);
-      return { ok: false, reason: 'no-option-selected', optionsCount: options.length };
+      } catch (e) {}
+
+      // If we clicked an input radio, dispatch change/input to ensure handlers run
+      try {
+        const radio = (clickTarget && clickTarget.tagName && clickTarget.tagName.toLowerCase() === 'input' && clickTarget.type === 'radio') ? clickTarget : (targetOption.querySelector('input[type="radio"]') || null);
+        if (radio) {
+          try { radio.checked = true; } catch (e) {}
+          try { radio.dispatchEvent(new Event('input', { bubbles: true })); radio.dispatchEvent(new Event('change', { bubbles: true })); } catch (e) {}
+        }
+      } catch (e) {}
+
+      // Click confirm if requested
+      try {
+        if (confirmSelector) {
+          const confirmBtn = document.querySelector(confirmSelector);
+          if (confirmBtn) { try { confirmBtn.click(); } catch (e) { confirmBtn.dispatchEvent(new MouseEvent('click', { bubbles: true })); } }
+        }
+      } catch (e) {}
+
+      return { ok: true, picked: (chosen && chosen.matches ? chosen.matches.map(r => r.selector).join(',') : ''), option: (targetOption && targetOption.outerHTML) };
     }
     // Actions that do NOT require a selector should be handled early
     if (action === 'waitForNavigation') {

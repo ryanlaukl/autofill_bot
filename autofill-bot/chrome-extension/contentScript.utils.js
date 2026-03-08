@@ -47,8 +47,7 @@
           if (any) return any;
         }
       }
-      const img = document.querySelector('label.toggle-check-button-2 img[alt="有空位"]');
-      if (img) return img.closest('label') || img;
+      // No site-specific fallbacks here; caller should provide config-driven selectors
     } catch (e) {}
     return null;
   }
