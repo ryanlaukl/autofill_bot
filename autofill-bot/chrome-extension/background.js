@@ -203,8 +203,17 @@ chrome.runtime.onMessage.addListener(function(msg, sender, sendResponse) {
               pageCfg.actionList.forEach(function(group, idx) {
                 seq = seq.then(function() {
                   var timeout = (group && group.when && group.when.timeout) ? group.when.timeout : 60000;
-                  console.log('[bg] waiting for group', name, idx);
-                  return waitForGroupCondition(tabId, group, timeout)
+                  // Wait for the tab to finish any in-progress navigation before checking
+                  // the group condition. Without this, executeScript can fail while the tab
+                  // is mid-navigation and the condition resolves immediately with ok:false,
+                  // causing the next group's actions to be injected before the content
+                  // script on the new page is ready (message gets lost).
+                  console.log('[bg] waiting for tab to stabilise, group', name, idx);
+                  return waitForTabComplete(tabId, 30000)
+                  .then(function() {
+                    console.log('[bg] waiting for group', name, idx);
+                    return waitForGroupCondition(tabId, group, timeout);
+                  })
                   .then(function(condRes) {
                     console.log('[bg] group.condition', name, idx, condRes);
                     var actionsToSend = (group && Array.isArray(group.actions) && group.actions.length) ? [group] : [];
